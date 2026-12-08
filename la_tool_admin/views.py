@@ -64,6 +64,29 @@ APP_PERMISSIONS = [
 ]
 
 
+def _app_perm_codes(user):
+    """App-Rechte (Codenamen aus APP_PERMISSIONS), die `user` hat – direkt oder über Gruppen; Superuser alle."""
+    known = {code for code, _ in APP_PERMISSIONS}
+    if user.is_superuser:
+        return known
+    if not user.is_active:
+        return set()
+    return {perm.split('.', 1)[1] for perm in user.get_all_permissions() if perm.startswith('app.')} & known
+
+
+def _group_perm_codes(group):
+    """App-Rechte einer Gruppe (Codenamen)."""
+    if group is None or not group.pk:
+        return set()
+    known = {code for code, _ in APP_PERMISSIONS}
+    return set(group.permissions.filter(content_type__app_label='app').values_list('codename', flat=True)) & known
+
+
+def _may_handle(actor, codes):
+    """Rechte vergeben/entziehen darf nur, wer sie selbst alle hat (Issue #26); Superuser immer."""
+    return actor.is_superuser or set(codes) <= _app_perm_codes(actor)
+
+
 def admin_permission_required(*perms):
     """Decorator für Admin-Seiten: Anmeldung, 'access_admin' und alle übergebenen Rechte nötig.
 
@@ -359,6 +382,25 @@ def admin_users(request):
         if needs_group_perm and not request.user.has_perm('app.manage_groups'):
             raise PermissionDenied(_missing_permission_text(request.user, ('app.manage_groups',)))
 
+        # Nur Rechte vergeben oder entziehen, die man selbst hat – auch über Gruppen, Admin-Status oder die
+        # Übernahme eines höher berechtigten Kontos (Passwort zurücksetzen, Löschen) (Issue #26)
+        denied = ''
+        if target.is_superuser or target.pk == request.user.pk:
+            pass  # wird unten ohnehin nicht geändert
+        elif action == 'toggle_perm' and not _may_handle(request.user, {request.POST.get('perm_codename', '')}):
+            denied = 'Du kannst nur Rechte vergeben oder entziehen, die du selbst hast.'
+        elif action in ('make_admin', 'remove_admin') and not _may_handle(request.user, _group_perm_codes(admin_group)):
+            denied = 'Die Admin-Gruppe hat Rechte, die du selbst nicht hast.'
+        elif action in ('pin_group', 'unpin_group', 'add_group', 'remove_group'):
+            group = get_object_or_404(Group, pk=request.POST.get('group_id'))
+            if not _may_handle(request.user, _group_perm_codes(group)):
+                denied = f'Die Gruppe „{group.name}“ hat Rechte, die du selbst nicht hast.'
+        elif action in ('reset_password', 'delete_user') and not _may_handle(request.user, _app_perm_codes(target)):
+            denied = f'{target_name(target)} hat Rechte, die du selbst nicht hast.'
+        if denied:
+            messages.error(request, denied)
+            return redirect(f"{reverse('admin_users')}?offen={target.pk}#user-{target.pk}")
+
         if not target.is_superuser and target.pk != request.user.pk:
             if action == 'make_admin':
                 # Manuell vergeben = festgesetzt: der IdP-Abgleich entfernt die Admin-Gruppe nicht mehr
@@ -468,6 +510,17 @@ def admin_users(request):
         u.la_perms_group = (inherited & all_codes) - u.la_perms_direct
         u.has_admin_access = u.is_superuser or 'access_admin' in u.la_perms_direct | u.la_perms_group
 
+    # Was die handelnde Person ändern darf (Issue #26): nur eigene Rechte, Gruppen und Konten ohne mehr Rechte
+    actor_codes = _app_perm_codes(request.user)
+    actor_all = request.user.is_superuser
+    for u in users_list:
+        u.manageable = actor_all or (u.la_perms_direct | u.la_perms_group) <= actor_codes
+    all_groups = list(Group.objects.order_by('name').prefetch_related(
+        Prefetch('permissions', queryset=app_perms, to_attr='app_perms')))
+    for g in all_groups:
+        g.manageable = actor_all or ({p.codename for p in g.app_perms} & all_codes) <= actor_codes
+    admin_manageable = actor_all or _group_perm_codes(admin_group) <= actor_codes
+
     pinned = {}
     for user_id, group_id in PinnedGroup.objects.values_list('user_id', 'group_id'):
         pinned.setdefault(user_id, set()).add(group_id)
@@ -478,8 +531,10 @@ def admin_users(request):
     return render(request, 'admin-users.html', {
         'user': request.user,
         'users': users_list,
-        'all_groups': Group.objects.order_by('name'),
+        'all_groups': all_groups,
         'admin_group': admin_group,
+        'admin_manageable': admin_manageable,
+        'grantable_perms': actor_codes,
         'temp_pw_info': temp_pw_info,
         'app_permissions': APP_PERMISSIONS,
         'open_user': int(request.GET['offen']) if request.GET.get('offen', '').isdigit() else None,
@@ -1916,20 +1971,29 @@ def _group_snapshot(group):
     }
 
 
-def _set_group_permissions(group, codenames):
-    """App-Rechte der Gruppe auf die gewählten setzen; andere Rechte der Gruppe bleiben unberührt."""
+def _set_group_permissions(group, codenames, actor):
+    """App-Rechte der Gruppe auf die gewählten setzen; andere Rechte der Gruppe bleiben unberührt.
+
+    Ändern lassen sich nur Rechte, die `actor` selbst hat (Issue #26); alle anderen behalten ihren Zustand.
+    """
     known = [c for c, _ in APP_PERMISSIONS]
-    wanted = set(codenames) & set(known)
+    changeable = set(known) & _app_perm_codes(actor)
+    wanted = (set(codenames) & changeable) | (_group_perm_codes(group) - changeable)
     perms = Permission.objects.filter(content_type__app_label='app', codename__in=known)
     group.permissions.remove(*[p for p in perms if p.codename not in wanted])
     group.permissions.add(*[p for p in perms if p.codename in wanted])
 
 
-def _group_permission_context(group=None):
-    selected = set()
-    if group is not None:
-        selected = set(group.permissions.filter(content_type__app_label='app').values_list('codename', flat=True))
-    return {'app_permissions': APP_PERMISSIONS, 'selected_perms': selected}
+def _group_permission_context(group=None, actor=None):
+    selected = _group_perm_codes(group)
+    grantable = _app_perm_codes(actor) if actor is not None else set()
+    return {
+        'app_permissions': APP_PERMISSIONS,
+        'selected_perms': selected,
+        'grantable_perms': grantable,
+        # Name und Regeln (= Mitgliedschaft) nur ändern, wer alle Rechte der Gruppe selbst hat
+        'group_locked': actor is not None and not _may_handle(actor, selected),
+    }
 
 
 @admin_permission_required('app.manage_groups')
@@ -1972,6 +2036,9 @@ def admin_autogroup_create(request):
         if form.is_valid():
             group_name = form.cleaned_data['group_name']
             group, created = Group.objects.get_or_create(name=group_name)
+            if not created and not _may_handle(request.user, _group_perm_codes(group)):
+                messages.error(request, f'Die Gruppe „{group.name}“ gibt es schon, und sie hat Rechte, die du selbst nicht hast.')
+                return redirect('admin_autogroup_list')
             before = {} if created else _group_snapshot(group)
             try:
                 rule = AutoGroupRule.objects.get(group=group)
@@ -1981,7 +2048,7 @@ def admin_autogroup_create(request):
             entra_raw = form.cleaned_data.get('entra_group_ids_text', '')
             rule.entra_group_ids = [ln.strip() for ln in entra_raw.splitlines() if ln.strip()]
             rule.save()
-            _set_group_permissions(group, request.POST.getlist('perms'))
+            _set_group_permissions(group, request.POST.getlist('perms'), request.user)
             log_edit(request.user, group, 'create' if created else 'update', diff(before, _group_snapshot(group)))
             messages.success(request, f'Gruppe „{group.name}“ gespeichert.')
             return redirect('admin_autogroup_list')
@@ -1995,7 +2062,7 @@ def admin_autogroup_create(request):
         'selected_divera_qual_ids': set(),
         'selected_entra_group_ids': [],
         'title': 'Neue Gruppe',
-        **_group_permission_context(),
+        **_group_permission_context(actor=request.user),
     })
 
 
@@ -2012,16 +2079,18 @@ def admin_autogroup_edit(request, group_id):
         form = AutoGroupRuleForm(request.POST)
         if form.is_valid():
             before = _group_snapshot(group)
-            group_name = form.cleaned_data['group_name']
+            locked = not _may_handle(request.user, _group_perm_codes(group))
+            group_name = group.name if locked else form.cleaned_data['group_name']
             if group_name != group.name:
                 group.name = group_name
                 group.save()
-            rule.divera_qual_ids = [int(x) for x in request.POST.getlist('divera_qual_ids') if str(x).isdigit()]
-            entra_raw = form.cleaned_data.get('entra_group_ids_text', '')
-            rule.entra_group_ids = [ln.strip() for ln in entra_raw.splitlines() if ln.strip()]
-            if rule.pk or rule.divera_qual_ids or rule.entra_group_ids:
-                rule.save()
-            _set_group_permissions(group, request.POST.getlist('perms'))
+            if not locked:
+                rule.divera_qual_ids = [int(x) for x in request.POST.getlist('divera_qual_ids') if str(x).isdigit()]
+                entra_raw = form.cleaned_data.get('entra_group_ids_text', '')
+                rule.entra_group_ids = [ln.strip() for ln in entra_raw.splitlines() if ln.strip()]
+                if rule.pk or rule.divera_qual_ids or rule.entra_group_ids:
+                    rule.save()
+            _set_group_permissions(group, request.POST.getlist('perms'), request.user)
             log_edit(request.user, group, 'update', diff(before, _group_snapshot(group)))
             messages.success(request, f'Gruppe „{group.name}“ gespeichert.')
             return redirect('admin_autogroup_list')
@@ -2041,13 +2110,16 @@ def admin_autogroup_edit(request, group_id):
         'selected_entra_group_ids': rule.entra_group_ids,
         'title': f'Gruppe bearbeiten: {group.name}',
         'mapped_entra': group.name in {n for gid, n in getattr(settings, 'AZURE_GROUPS_MAPPING', {}).items() if gid},
-        **_group_permission_context(group),
+        **_group_permission_context(group, request.user),
     })
 
 
 @admin_permission_required('app.manage_groups')
 def admin_autogroup_delete(request, group_id):
     group = get_object_or_404(Group, pk=group_id)
+    if request.method == 'POST' and not _may_handle(request.user, _group_perm_codes(group)):
+        messages.error(request, f'Die Gruppe „{group.name}“ hat Rechte, die du selbst nicht hast.')
+        return redirect('admin_autogroup_edit', group_id=group_id)
     if request.method == 'POST':
         delete_group = request.POST.get('delete_group') == '1'
         before = _group_snapshot(group)
