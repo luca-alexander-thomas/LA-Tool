@@ -32,6 +32,7 @@ Schutzmechanismen:
 
 - Jede Admin-View ist mit `admin_permission_required` geschützt (403 mit Angabe des fehlenden Rechts).
 - Rechte- und Gruppenänderungen sowie Eingriffe in Admin-Konten verlangen `manage_groups`.
+- **Keine Rechteausweitung:** Wer kein Superuser ist, kann nur Rechte vergeben oder entziehen, die er selbst hat. Das gilt auch indirekt: Personen in Gruppen aufnehmen oder daraus entfernen, „Admin machen/entziehen“, Name und Divera-/Entra-Regeln einer Gruppe ändern und Gruppen löschen nur, wenn die Gruppe keine Rechte hat, die man selbst nicht hat. Passwort zurücksetzen und Löschen nur bei Konten ohne mehr Rechte als man selbst (sonst wäre eine Kontoübernahme möglich). Nicht änderbare Rechte und Knöpfe erscheinen ausgegraut; der Server prüft unabhängig davon.
 - Das eigene Konto und Superuser lassen sich in der Benutzerverwaltung nicht ändern.
 
 **Rechte an Gruppen** vergibt Admin → Einstellungen → Gruppen und Rechte (`manage_groups`). Alle Mitglieder erben sie. So erhalten z.&nbsp;B. alle Mitglieder der Entra-Admin-Gruppe (`AZURE_GROUP_ADMINS_ID` → Gruppe `LA-Tool-Admins`, oder eine Auto-Gruppe mit dieser Entra-ID) beim Microsoft-Login ihre Admin-Rechte. Die Liste zeigt alle Gruppen, auch solche ohne Regel.

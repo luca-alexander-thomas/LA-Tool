@@ -150,7 +150,7 @@ class GroupPermissionAdminTests(TestCase):
     def setUp(self):
         self.group = Group.objects.create(name='LA-Tool-Admins')
         self.admin = User.objects.create_user('admin')
-        grant(self.admin, 'access_admin', 'manage_groups')
+        grant(self.admin, 'access_admin', 'manage_groups', 'manage_exams')
         self.member = User.objects.create_user('betreuer')
         self.member.groups.add(self.group)
 

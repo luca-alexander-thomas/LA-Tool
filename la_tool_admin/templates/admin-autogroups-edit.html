@@ -24,7 +24,11 @@
             <div class="card-body">
                 <div class="max-w-lg">
                     <label class="form-label" for="{{ form.group_name.id_for_label }}">{{ form.group_name.label }}</label>
+                    {% if group_locked %}
+                    <input type="text" class="form-control" name="group_name" id="{{ form.group_name.id_for_label }}" value="{{ group.name }}" readonly>
+                    {% else %}
                     {{ form.group_name }}
+                    {% endif %}
                     <div class="form-text">Entspricht dem Django-Gruppennamen. Wird für Zugriffsrechte und Inhaltszuweisungen verwendet.</div>
                     {% if mapped_entra %}
                     <div class="form-text">Diese Gruppe ist in der <code>.env</code> einer Entra-Gruppe zugeordnet (<code>AZURE_GROUP_…_ID</code>). Nicht umbenennen, sonst greift die Zuordnung nicht mehr.</div>
@@ -46,14 +50,21 @@
                 </div>
             </div>
             <div class="card-body">
+                {% if group_locked %}
+                <div class="alert alert-warning mb-3">
+                    {% include "icons/lock-closed.html" with cls="size-5 shrink-0" %}
+                    <span>Diese Gruppe hat Rechte, die du selbst nicht hast. Name, Divera- und Entra-Regeln bleiben deshalb unverändert; ändern kannst du nur deine eigenen Rechte.</span>
+                </div>
+                {% endif %}
                 <div class="grid gap-2 sm:grid-cols-2">
                     {% for code, label in app_permissions %}
-                    <div class="form-check rounded-xl border border-line p-3 has-[:checked]:border-accent has-[:checked]:bg-accent-soft">
+                    <div class="form-check rounded-xl border border-line p-3 has-[:checked]:border-accent has-[:checked]:bg-accent-soft {% if code not in grantable_perms %}opacity-60{% endif %}">
                         <input class="form-check-input" type="checkbox" name="perms" value="{{ code }}" id="perm_{{ code }}"
-                               {% if code in selected_perms %}checked{% endif %}>
+                               {% if code in selected_perms %}checked{% endif %}
+                               {% if code not in grantable_perms %}disabled title="Du hast dieses Recht selbst nicht und kannst es daher weder vergeben noch entziehen"{% endif %}>
                         <label class="form-check-label w-full" for="perm_{{ code }}">
                             <span class="font-semibold">{{ label }}</span>
-                            <span class="block text-xs text-ink-3">{{ code }}</span>
+                            <span class="block text-xs text-ink-3">{{ code }}{% if code not in grantable_perms %} · {% include "icons/lock-closed.html" with cls="inline size-3" %} hast du selbst nicht{% endif %}</span>
                         </label>
                     </div>
                     {% endfor %}
@@ -61,6 +72,8 @@
             </div>
         </section>
 
+        {# Regeln bestimmen die Mitgliedschaft: gesperrt, wenn die Gruppe Rechte hat, die man selbst nicht hat #}
+        <fieldset class="space-y-4 {% if group_locked %}opacity-60{% endif %}" {% if group_locked %}disabled{% endif %}>
         {# Divera Qualifikationen #}
         <section class="card">
             <div class="card-header">
@@ -120,6 +133,7 @@
                 {% endif %}
             </div>
         </section>
+        </fieldset>
 
         {% if form.non_field_errors %}
         <div class="alert alert-danger">
